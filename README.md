@@ -1,49 +1,57 @@
 # 3W Stock
 
-Sistema de stock y gestión comercial para 3W, una empresa de refrigeración industrial. Reemplaza un programa de escritorio en Visual FoxPro sin migrar los datos a otro formato: los archivos que ya existían siguen siendo la fuente de verdad, y encima se montó una aplicación multiusuario con sincronización en tiempo real.
+Stock and sales management system for 3W, an industrial refrigeration company. It replaced a Visual FoxPro desktop
+program without moving the data into a database: the CSV export from FoxPro became the single source of truth, and
+a multi-user application with live sync was built on top of it. FoxPro was retired.
 
-> Este repositorio es una vitrina: documenta el proyecto, no contiene su código. El código y los datos son de 3W.
+> This repository is a showcase: it documents the project and doesn't contain its code. The code and the data
+> belong to 3W.
 
-![Repuestos](assets/repuestos.png)
+![Spare parts](assets/repuestos.png)
 
-## El problema
+## The problem
 
-El inventario de repuestos, los clientes, los pedidos y los presupuestos vivían en un programa de Visual FoxPro de varias décadas:
+The spare-parts inventory, the customers, the orders and the quotes lived in an old Visual FoxPro program:
 
-- Monolítico y atado a una sola PC: no había forma de que dos personas de la oficina trabajaran a la vez.
-- Los datos estaban en archivos que la gente también abría en Excel, y ese hábito no se podía romper.
-- Cada presupuesto o pedido se armaba a mano fuera del sistema.
+- Monolithic and tied to a single PC: two people in the office couldn't work at the same time.
+- The data lived in files people also opened in Excel, and that habit wasn't going to change.
+- Quotes and orders were put together by hand outside the system.
 
-Migrar todo a una base de datos nueva implicaba un corte de operación y perder la compatibilidad con Excel. La restricción de diseño fue la contraria: **modernizar sin mover los datos de lugar ni cambiarles el formato**.
+Moving everything into a new database meant stopping operations and losing Excel compatibility. The design
+constraint was the opposite: **modernize without changing the data's format**.
 
-## Qué se construyó
+## What was built
 
-- **Un servidor Node.js** que es el único proceso autorizado a escribir los archivos. Lee todos los CSV a memoria al arrancar y expone una API REST por módulo.
-- **Una app de escritorio Electron + React** que se instala en cada PC de la oficina. No escribe nada a disco: todo pasa por la API.
-- **Sincronización en vivo por WebSocket**: cuando una PC graba, las demás refrescan la vista afectada sin recargar.
-- **Exportadores a PDF, Word y Excel** para listados de stock, pedidos, presupuestos, mano de obra y recibos.
+- **A Node.js server** that is the only process allowed to write the files. It loads every CSV into memory at
+  startup and exposes a REST API per module.
+- **An Electron + React desktop app** installed on every office PC. It never touches the data files: everything
+  goes through the API.
+- **Live sync over WebSocket**: when one PC saves, the others refresh the affected view without reloading.
+- **Server-side export**: the stock list, and each order, quote, labor sheet and receipt as a document, in PDF and
+  Word (and Excel for stock, orders and receipts).
 
-Módulos: repuestos (con ajuste rápido de stock y alerta de bajo mínimo), clientes, pedidos, presupuestos, mano de obra y recibos.
+Modules: spare parts (quick stock adjustment, below-minimum alert and filter), customers, orders, quotes, labor and
+receipts. Spare parts and customers are in production; the other four are in validation and use.
 
-## Arquitectura
+## Architecture
 
 ```mermaid
 flowchart LR
-    subgraph PCS["PCs de la oficina"]
-        A["App Electron + React"]
-        B["App Electron + React"]
-        C["App Electron + React"]
+    subgraph PCS["Office PCs"]
+        A["Electron + React app"]
+        B["Electron + React app"]
+        C["Electron + React app"]
     end
 
-    subgraph SRV["Servidor (una sola instancia en la red local)"]
-        API["API REST<br/>Express"]
-        STORE["CsvStore<br/>cache + mutex por archivo<br/>+ escritura atómica"]
+    subgraph SRV["Server (one instance on the local network)"]
+        API["REST API<br/>Express"]
+        STORE["CsvStore<br/>cache + per-file mutex<br/>+ atomic writes"]
         WS["WebSocket /ws"]
     end
 
-    subgraph DISK["Disco del servidor"]
-        CSV["Archivos CSV<br/>(formato original, fuente de verdad)"]
-        BAK["Backups rotados<br/>antes de cada escritura"]
+    subgraph DISK["Server disk"]
+        CSV["CSV files<br/>(original format, source of truth)"]
+        BAK["Rotated backups<br/>before every write"]
     end
 
     A & B & C -- "HTTP" --> API
@@ -54,50 +62,66 @@ flowchart LR
     WS -. "broadcast" .-> A & B & C
 ```
 
-El ciclo central: una PC graba → el servidor toma el lock del archivo, guarda un backup, escribe a un temporal y lo renombra (operación atómica) → avisa por WebSocket qué archivo cambió → cada PC vuelve a pedir solo la sección afectada.
+The core loop: a PC saves → the server takes the file's lock, saves a backup, writes to a temp file and renames it
+(an atomic operation) → it announces over WebSocket which file changed → each PC requests only the affected section
+again.
 
-## Decisiones técnicas
+## Technical decisions
 
-**CSV como fuente de verdad, con round-trip byte a byte.** El parser y el serializador respetan exactamente el formato que generaba FoxPro: fin de línea CRLF, comillas RFC 4180, padding y formato numérico. Un test lee cada archivo real, lo vuelve a serializar y compara contra el original; tiene que dar idéntico para todos antes y después de cualquier cambio al parser. Por eso los archivos se pueden seguir abriendo en Excel.
+**CSV as the source of truth, with a byte-for-byte round trip.** The parser and serializer keep exactly the format
+FoxPro produced: CRLF line endings, RFC 4180 quoting, padding and number formatting. A test reads every real file,
+serializes it again and compares it with the original byte for byte, reporting the exact byte where a file first
+differs; it has to match for every file before and after any parser change. That's why the files can still be
+opened in Excel.
 
-**Concurrencia sin base de datos.** Un solo proceso escribe, con un mutex por archivo. Las operaciones que tocan varios archivos (cabecera y detalle de un pedido) toman los locks en orden alfabético para evitar deadlocks. La escritura es `archivo.tmp` → `rename()`: si el proceso muere a mitad de camino, el original queda intacto. El trade-off asumido es *last-write-wins*, aceptable para una oficina chica.
+**Concurrency without a database.** A single process writes, with a mutex per file. Operations that touch several
+files (an order's header and lines) take the locks in alphabetical order to avoid deadlocks. Writes go
+`file.tmp` → `rename()`: if the process dies halfway, the original stays intact. The accepted trade-off is
+*last-write-wins*, fine for a small office.
 
-**IDs heredados.** Los identificadores internos se reservan desde un archivo de contadores y se codifican en base 36 de cinco caracteres, el mismo formato que usaba el sistema viejo, para que convivan registros nuevos y antiguos.
+**Legacy IDs.** Customer, order, quote and labor IDs are reserved from a counters file and encoded in five-character
+base 36, the same format the old system used, so new and old records live side by side. Receipts keep their legacy
+numbering.
 
-**Payload de sincronización mínimo.** El WebSocket solo informa qué archivo cambió, no los datos. El cliente mapea el archivo a la sección que corresponde y la vuelve a pedir. Si la conexión se cae, reintenta con backoff exponencial y la interfaz muestra el estado.
+**Minimal sync payload.** The WebSocket only says which file changed, not the data. The client maps the file to its
+section and requests it again. If the connection drops, it retries with exponential backoff and the UI shows the
+connection state.
 
-**Backups automáticos.** Antes de cada escritura se guarda una copia con timestamp, con rotación por archivo.
+**Automatic backups.** Before every write a timestamped copy is saved, rotated per file.
 
 ## Stack
 
-| Capa | Tecnología |
+| Layer | Technology |
 |---|---|
-| Servidor | Node.js, Express, `ws` |
-| Almacenamiento | Archivos CSV del sistema original, sin base de datos |
-| Exportación | `pdfkit`, `docx`, `exceljs` |
-| Escritorio | Electron, React, Vite |
-| Distribución | Instalador NSIS para Windows con `electron-builder` |
-| Servidor en la oficina | Raspberry Pi con PM2, o una PC de la red local |
+| Server | Node.js, Express, `ws` (JavaScript) |
+| Storage | CSV files exported from the original system, no database |
+| Export | `pdfkit`, `docx`, `exceljs` |
+| Desktop | Electron 32, React 18, Vite |
+| Distribution | NSIS installer for Windows with `electron-builder` |
+| Office server | Raspberry Pi with PM2, or a PC on the local network |
 
-## Qué cambió para la operación
+## What changed for the business
 
-- Varias personas trabajan sobre el mismo stock al mismo tiempo, y cada una ve los cambios de las otras en el momento.
-- Los repuestos por debajo del mínimo se marcan solos y se pueden filtrar.
-- Presupuestos, pedidos y recibos salen del sistema como PDF, Word o Excel en vez de armarse a mano.
-- Los datos siguen en el mismo formato de siempre: nada quedó encerrado en una base nueva y Excel sigue sirviendo.
-- Cada escritura deja un backup, así que un error de carga se puede deshacer.
+- Several people work on the same stock at the same time, and each sees the others' changes right away.
+- Spare parts below their minimum are flagged automatically and can be filtered.
+- Quotes, orders and receipts come out of the system as documents instead of being put together by hand.
+- The data stays in the same format as always: nothing got locked inside a new database, and the files can still be
+  opened in Excel.
+- Every write leaves a backup, so a data-entry mistake can be rolled back.
 
-| Clientes | Presupuestos |
+| Customers | Quotes |
 |---|---|
-| ![Clientes](assets/clientes.png) | ![Presupuestos](assets/presupuestos.png) |
+| ![Customers](assets/clientes.png) | ![Quotes](assets/presupuestos.png) |
 
-*Capturas tomadas de una corrida local con datos ficticios.*
+*Screenshots from a local run with fictional data.*
 
-## Próximos pasos
+## Next steps
 
-- Cuenta corriente de clientes y reportes (stock valorizado, ventas por período).
-- Espejo de una sola vía hacia PostgreSQL, para que los datos de stock queden junto a los de la plataforma de monitoreo de 3W y se puedan consultar con IA, sin tocar el CSV como fuente de verdad.
+- Customer account balances and reports (stock valuation, sales by period).
+- A one-way mirror to PostgreSQL, so stock data sits next to 3W's monitoring platform data and can be queried with
+  AI, without touching the CSV as the source of truth.
 
-## Rol
+## Role
 
-Diseño, desarrollo y despliegue de punta a punta por Faustino Watschinger: relevamiento del sistema anterior, arquitectura, servidor, app de escritorio, exportadores, empaquetado e instalación en la oficina.
+Design, development and deployment end to end by Faustino Watschinger: survey of the old system, architecture,
+server, desktop app, exporters, packaging and installation at the office.
